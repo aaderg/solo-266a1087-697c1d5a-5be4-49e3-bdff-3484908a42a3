@@ -9,6 +9,7 @@ __pycache__/
 *.img.tmp
 .fat16-tx-*
 .fat16-import-*
+.fat16-journal-*
 
 # Editor / OS noise
 .DS_Store

@@ -5,16 +5,20 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import threading
 from typing import BinaryIO, Optional
 
 from .editor import COPY_CHUNK, FatEditor
+from .engine import DiskEngine
 from .errors import FatError, NameError
+from .journal import JOURNAL_PREFIX, JOURNAL_SUFFIX, recover_journal
 from .locking import RWLock
 from .parser import ParsedImage, parse_image
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 DISK_SUFFIX = ".img"
 TMP_PREFIX = ".fat16-tx-"
+IMPORT_PREFIX = ".fat16-import-"
 
 
 class DiskHandle:
@@ -29,16 +33,38 @@ class DiskStore:
         self.directory = os.path.abspath(directory)
         os.makedirs(self.directory, exist_ok=True)
         self._handles: dict[str, DiskHandle] = {}
-        self._guard = __import__("threading").Lock()
+        self._engines: dict[str, DiskEngine] = {}
+        self._guard = threading.Lock()
         self._cleanup_temp_files()
+        self._recover_journals()
 
     # ------------------------------------------------------------------
     def _cleanup_temp_files(self) -> None:
         """Remove leftovers of transactions interrupted by a hard stop."""
         for entry in os.listdir(self.directory):
-            if entry.startswith(TMP_PREFIX):
+            if entry.startswith(TMP_PREFIX) or entry.startswith(IMPORT_PREFIX):
                 try:
                     os.unlink(os.path.join(self.directory, entry))
+                except OSError:
+                    pass
+
+    def _recover_journals(self) -> None:
+        """Roll back any in-place transaction killed mid-flight last run."""
+        for entry in os.listdir(self.directory):
+            if not (entry.startswith(JOURNAL_PREFIX)
+                    and entry.endswith(JOURNAL_SUFFIX)):
+                continue
+            name = entry[len(JOURNAL_PREFIX):-len(JOURNAL_SUFFIX)]
+            jpath = os.path.join(self.directory, entry)
+            img_path = os.path.join(self.directory, name + DISK_SUFFIX)
+            try:
+                if os.path.exists(img_path):
+                    recover_journal(jpath, img_path)
+                else:
+                    os.unlink(jpath)
+            except OSError:
+                try:
+                    os.unlink(jpath)
                 except OSError:
                     pass
 
@@ -69,6 +95,25 @@ class DiskStore:
                 h = DiskHandle(name, path)
                 self._handles[name] = h
             return h
+
+    def engine(self, name: str) -> DiskEngine:
+        """Return the cached fast engine for a stored disk."""
+        self.handle(name)  # validates name and existence
+        with self._guard:
+            eng = self._engines.get(name)
+            if eng is None:
+                eng = DiskEngine(self.directory, name)
+                self._engines[name] = eng
+            return eng
+
+    def _drop_engine(self, name: str) -> None:
+        with self._guard:
+            eng = self._engines.pop(name, None)
+        if eng is not None:
+            try:
+                eng.close()
+            except OSError:
+                pass
 
     def list_disks(self) -> list[dict]:
         out = []
@@ -122,7 +167,7 @@ class DiskStore:
             raise FatError(
                 f"disk {name!r} already exists", code="conflict",
             )
-        fd, tmp_path = tempfile.mkstemp(prefix=".fat16-import-", dir=self.directory)
+        fd, tmp_path = tempfile.mkstemp(prefix=IMPORT_PREFIX, dir=self.directory)
         bytes_seen = 0
         try:
             with os.fdopen(fd, "wb") as dst:
@@ -149,6 +194,9 @@ class DiskStore:
             except FileNotFoundError:
                 pass
             raise
+        # The published inode changed: discard any engine pinned to the old
+        # one (its snapshots keep their own fds until the streams drain).
+        self._drop_engine(name)
         with self._guard:
             self._handles.pop(name, None)
         return {
@@ -159,8 +207,13 @@ class DiskStore:
 
     def delete_disk(self, name: str) -> None:
         h = self.handle(name)
+        self._drop_engine(name)
         with h.lock.write_lock():
             os.unlink(h.path)
+            try:
+                os.unlink(journal_path_for(self.directory, name))
+            except FileNotFoundError:
+                pass
             with self._guard:
                 self._handles.pop(name, None)
 
@@ -175,3 +228,8 @@ class DiskStore:
         except Exception:
             h.lock.release_read()
             raise
+
+
+def journal_path_for(directory: str, name: str) -> str:
+    from .journal import journal_path
+    return journal_path(directory, name)

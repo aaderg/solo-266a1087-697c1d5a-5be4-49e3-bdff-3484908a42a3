@@ -6,13 +6,13 @@ import hashlib
 import json
 import os
 import re
+import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
 from . import geometry as G
-from .editor import COPY_CHUNK
 from .errors import FatError, NotFoundError
 from .store import DiskStore
 
@@ -78,6 +78,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.remaining -= len(chunk)
             return chunk
 
+    def _handle_unexpected(self, exc: Exception) -> None:
+        traceback.print_exc()
+        try:
+            self.send_raw_error(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", str(exc),
+            )
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------
     # Routing
     # ------------------------------------------------------------------
@@ -93,6 +102,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_raw_error(
                 HTTPStatus.BAD_REQUEST, "bad_request", str(exc),
             )
+        except BrokenPipeError:
+            pass
+        except Exception as exc:  # keep the process and service alive
+            self._handle_unexpected(exc)
 
     def do_POST(self) -> None:
         try:
@@ -107,6 +120,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_raw_error(
                 HTTPStatus.BAD_REQUEST, "bad_request", str(exc),
             )
+        except BrokenPipeError:
+            pass
+        except Exception as exc:
+            self._handle_unexpected(exc)
 
     def do_DELETE(self) -> None:
         try:
@@ -116,6 +133,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 HTTPStatus.UNPROCESSABLE_ENTITY
             )
             self.send_error_json(exc, status)
+        except BrokenPipeError:
+            pass
+        except Exception as exc:
+            self._handle_unexpected(exc)
 
     # ------------------------------------------------------------------
     # GET routes
@@ -132,22 +153,18 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         # /disks/{name}
         if len(parts) == 2 and parts[0] == "disks":
-            h, parsed = self.store.parse(parts[1])
-            with h.lock.read_lock():
-                self.send_json(HTTPStatus.OK,
-                               self._disk_info(parts[1], h, parsed))
+            eng = self.store.engine(parts[1])
+            self.send_json(HTTPStatus.OK, eng.info_geometry())
             return
         # /disks/{name}/stats
         if len(parts) == 3 and parts[0] == "disks" and parts[2] == "stats":
-            h, parsed = self.store.parse(parts[1])
-            with h.lock.read_lock():
-                self.send_json(HTTPStatus.OK, parsed.stats())
+            eng = self.store.engine(parts[1])
+            self.send_json(HTTPStatus.OK, eng.stats())
             return
         # /disks/{name}/tree
         if len(parts) == 3 and parts[0] == "disks" and parts[2] == "tree":
-            h, parsed = self.store.parse(parts[1])
-            with h.lock.read_lock():
-                self.send_json(HTTPStatus.OK, parsed.tree())
+            eng = self.store.engine(parts[1])
+            self.send_json(HTTPStatus.OK, eng.tree())
             return
         # /disks/{name}/sha256
         if len(parts) == 3 and parts[0] == "disks" and parts[2] == "sha256":
@@ -164,66 +181,40 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         self.send_raw_error(HTTPStatus.NOT_FOUND, "not_found", "unknown route")
 
-    def _disk_info(self, name: str, h, parsed) -> dict:
-        st = os.stat(h.path)
-        info = {
-            "name": name,
-            "size_bytes": st.st_size,
-            "geometry": {
-                "bytes_per_sector": parsed.geo.bytes_per_sector,
-                "sectors_per_cluster": parsed.geo.sectors_per_cluster,
-                "bytes_per_cluster": parsed.geo.bytes_per_cluster,
-                "total_sectors": parsed.geo.total_sectors,
-                "reserved_sectors": parsed.geo.reserved_sectors,
-                "num_fats": parsed.geo.num_fats,
-                "fat_size_sectors": parsed.geo.fat_size_sectors,
-                "root_entries": parsed.geo.root_entries,
-                "media": f"0x{parsed.geo.media:02X}",
-            },
-        }
-        info.update(parsed.stats())
-        return info
-
     def _handle_disk_sha256(self, name: str) -> None:
-        h, f, size = self.store.export_stream(name)
+        eng = self.store.engine(name)
+        parsed, snap = eng.open_view()
         try:
             digest = hashlib.sha256()
-            while True:
-                chunk = f.read(COPY_CHUNK)
-                if not chunk:
-                    break
+            for chunk in snap.iter_image():
                 digest.update(chunk)
         finally:
-            f.close()
-            h.lock.release_read()
+            snap.close()
         self.send_json(HTTPStatus.OK, {
             "name": name,
-            "size": size,
+            "size": snap.size,
             "sha256": digest.hexdigest(),
         })
 
     def _handle_export(self, name: str) -> None:
-        # Lock is acquired before opening and released only after the last byte,
-        # so concurrent exports all see the same starting disk state.
-        h, f, size = self.store.export_stream(name)
+        # The snapshot is a coherent point-in-time view; streaming it holds no
+        # writer lock, so a slow client never blocks same-disk mutations.
+        eng = self.store.engine(name)
+        snap = eng.open_snapshot()
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Length", str(snap.size))
             self.send_header(
                 "Content-Disposition",
                 f'attachment; filename="{name}.img"',
             )
             self.end_headers()
-            while True:
-                chunk = f.read(COPY_CHUNK)
-                if not chunk:
-                    break
+            for chunk in snap.iter_image():
                 self.wfile.write(chunk)
             self.wfile.flush()
         finally:
-            f.close()
-            h.lock.release_read()
+            snap.close()
 
     def _handle_read_file(self, name: str, raw_path: str) -> None:
         components = G.split_path(raw_path)
@@ -234,8 +225,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             return
         want_hash = self.query().get("sha256") == "1"
-        h, parsed = self.store.parse(name)
-        with h.lock.read_lock():
+        eng = self.store.engine(name)
+        parsed, snap = eng.open_view()
+        try:
             entry = parsed.resolve(components)
             if entry.is_dir:
                 self.send_raw_error(
@@ -243,38 +235,24 @@ class ApiHandler(BaseHTTPRequestHandler):
                     f"{'/'.join(components)} is a directory",
                 )
                 return
-            editor = self._read_only_editor(h)
-            try:
-                digest = hashlib.sha256()
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(entry.file_size))
-                self.end_headers()
-                for chunk in editor.read_file_chunks(entry):
-                    if want_hash:
-                        digest.update(chunk)
-                    self.wfile.write(chunk)
-                self.wfile.flush()
+            digest = hashlib.sha256()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(entry.file_size))
+            self.end_headers()
+            for chunk in snap.iter_entry(entry):
                 if want_hash:
-                    # trailer carries the digest without buffering the body
-                    self.wfile.write(
-                        b"\n# sha256=" + digest.hexdigest().encode("ascii")
-                    )
-                    self.wfile.flush()
-            finally:
-                editor.f.close()
-                editor.f = None
-
-    def _read_only_editor(self, h):
-        from .editor import FatEditor
-        from .parser import parse_image
-        with open(h.path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            parsed = parse_image(f, size)
-        editor = FatEditor(h.path, parsed)
-        editor.f = open(h.path, "rb")
-        editor.tmp_path = None
-        return editor
+                    digest.update(chunk)
+                self.wfile.write(chunk)
+            self.wfile.flush()
+            if want_hash:
+                # trailer carries the digest without buffering the body
+                self.wfile.write(
+                    b"\n# sha256=" + digest.hexdigest().encode("ascii")
+                )
+                self.wfile.flush()
+        finally:
+            snap.close()
 
     # ------------------------------------------------------------------
     # POST routes
@@ -315,17 +293,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_json(HTTPStatus.CREATED, result)
 
     def _handle_compact(self, name: str) -> None:
-        h, editor, parsed = self.store.open_editor(name)
-        with h.lock.write_lock():
-            try:
-                editor.begin()
-                before = parsed.stats()
-                editor.compact()
-                editor.commit()
-            except Exception:
-                editor.rollback()
-                raise
-            after = editor.parsed.stats()
+        eng = self.store.engine(name)
+        before, after = eng.compact()
         self.send_json(HTTPStatus.OK, {"before": before, "after": after})
 
     def _handle_mkdir(self, name: str, raw_path: str) -> None:
@@ -335,15 +304,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST, "bad_request", "directory path required",
             )
             return
-        h, editor, parsed = self.store.open_editor(name)
-        with h.lock.write_lock():
-            try:
-                editor.begin()
-                head = editor.create_directory(components)
-                editor.commit()
-            except Exception:
-                editor.rollback()
-                raise
+        head = self.store.engine(name).mkdir(components)
         self.send_json(HTTPStatus.CREATED, {
             "path": "/" + "/".join(components),
             "first_cluster": head,
@@ -364,27 +325,19 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             return
         contiguous = self.query().get("contiguous") == "1"
-        h, editor, parsed = self.store.open_editor(name)
-        with h.lock.write_lock():
-            try:
-                editor.begin()
-                reader = self._LimitedReader(self.rfile, length)
-                result = editor.write_file(
-                    components, reader.read, length, contiguous,
-                )
-                # make sure the upload consumed exactly Content-Length bytes
-                tail = reader.read(1)
-                if tail:
-                    raise FatError(
-                        "upload body contains more bytes than Content-Length",
-                        code="bad_request",
-                    )
-                editor.commit()
-            except Exception:
-                editor.rollback()
-                raise
-            stats = editor.parsed.stats()
-        result["stats"] = stats
+        reader = self._LimitedReader(self.rfile, length)
+        eng = self.store.engine(name)
+        result = eng.write_file(
+            components, reader.read, length, contiguous,
+        )
+        # make sure the upload consumed exactly Content-Length bytes
+        tail = reader.read(1)
+        if tail:
+            raise FatError(
+                "upload body contains more bytes than Content-Length",
+                code="bad_request",
+            )
+        result["stats"] = eng.stats()
         self.send_json(HTTPStatus.CREATED, result)
 
     # ------------------------------------------------------------------
@@ -409,16 +362,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST, "bad_request", "file path required",
             )
             return
-        h, editor, parsed = self.store.open_editor(name)
-        with h.lock.write_lock():
-            try:
-                editor.begin()
-                editor.delete_entry(components)
-                editor.commit()
-            except Exception:
-                editor.rollback()
-                raise
-            stats = editor.parsed.stats()
+        eng = self.store.engine(name)
+        eng.delete_file(components)
+        stats = eng.stats()
         self.send_json(HTTPStatus.OK, {
             "deleted": "/" + "/".join(components),
             "stats": stats,
@@ -431,4 +377,6 @@ def make_server(host: str, port: int, data_dir: str) -> ThreadingHTTPServer:
     handler.store = store
     server = ThreadingHTTPServer((host, port), handler)
     server.quiet = True
+    # Slow export client threads must not block process shutdown / restart.
+    server.daemon_threads = True
     return server

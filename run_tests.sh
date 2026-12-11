@@ -18,4 +18,7 @@ echo "== HTTP API integration tests =="
 echo "== Crash-consistency and bounded-memory tests =="
 "$PYTHON" -I tests/test_reliability.py
 
+echo "== Journaled high-throughput engine tests =="
+"$PYTHON" -I tests/test_engine.py
+
 echo "All test suites passed."

@@ -30,8 +30,10 @@ app/
     geometry.py    # BPB 几何、8.3 命名规则与常量
     parser.py      # 流式解析 + 全量结构校验
     builder.py     # 镜像构建器（样本生成/损坏注入）
-    editor.py      # 事务化编辑、簇搬移、在线重排、双 FAT 同步
-    locking.py     # 写优先读写锁
+    editor.py      # 事务化编辑、簇搬移、在线重排、双 FAT 同步（库级临时文件事务）
+    engine.py      # HTTP 高速引擎：in-place 事务、批量快速重排、版本快照
+    journal.py     # 扇区 undo/WAL 日志、崩溃恢复与快照重建
+    locking.py     # 写优先读写锁（库级编辑器/删盘使用）
     store.py       # 持久卷管理、导入校验、原子发布
     errors.py      # 带偏移/簇号的结构化错误
     http_api.py    # 纯标准库 HTTP API
@@ -39,7 +41,7 @@ app/
 scripts/
   make_samples.py  # 生成合法碎片盘与 12 类坏盘样本
 samples/           # 随仓库发布的样本镜像 + manifest.json
-tests/             # 42 个单元/集成/可靠性测试（unittest）
+tests/             # 单元/集成/可靠性/引擎测试（unittest，./run_tests.sh 全跑）
 docker/entrypoint.sh
 Dockerfile
 docker-compose.yml
@@ -76,6 +78,7 @@ python3 scripts/make_samples.py samples
 python3 tests/test_fat16.py
 python3 tests/test_http_api.py
 python3 tests/test_reliability.py
+python3 tests/test_engine.py
 ```
 
 ## HTTP API 摘要
@@ -106,12 +109,24 @@ python3 tests/test_reliability.py
 
 ## 设计要点
 
-- **事务**：`FatEditor.begin()` 把当前镜像流式复制到同卷临时文件，所有改动只
-  作用于临时文件；`commit()` 先重写双 FAT、`fsync`，再 `os.replace` 原子替换，
-  替换后立即重新全量校验。任何异常 `rollback()` 删除临时文件，原盘不动。
-- **在线重排**：单备用簇置换算法，把所有已分配簇搬到数据区稠密前缀，每个簇
-  只被复制常数次；目录头簇移动时同步修正其 `.`、子目录 `..` 以及目录项首簇。
-- **锁**：每盘一把写优先读写锁。导出/读取可并发；写操作互斥并等待在途读者
-  排空，因此并发导出永远看到同一个起始盘面，绝不会出现撕裂镜像。
+- **高速引擎（`app/fat16/engine.py` + `journal.py`）**：HTTP 写路径不再为每个
+  小事务整盘复制 32MiB 镜像，而是 in-place 改盘 + 扇区级 undo 日志；compaction
+  使用 O(1) 前驱索引与「单备用簇置换」，FAT 拓扑在内存中维护、末尾一次性双写，
+  8000+ 簇重排从十余秒降到亚秒级；每事务后重新全量校验并刷新缓存。
+- **快照式慢导出**：`/export` 与文件读在请求开始时取得版本快照，按 undo 链逐
+  扇区重建一致盘面；慢客户端全程不持写锁，两路慢导出与成批改删并发时，小文件
+  写删/查询仍在百毫秒内返回，导出镜像可重新导入且与起始盘全文件一致（预写快照
+  与起始盘逐字节相同）。
+- **空间与崩溃边界**：无快照时 undo 日志立即截断，场景峰值额外占用仅数 MiB
+  （≤ 已存各盘总长 + 12MiB）；排空或 SIGKILL 重启后日志回滚/清理，占用回到
+  总长 + 2MiB 内，只呈现完整前态或后态。`FAT16_FSYNC=1` 可开启每提交 fsync。
+- **严格校验**：签名/BPB/截断/双 FAT 失配/成环/目录环/越界/共簇/孤儿/长度不符
+  等错误在高位簇（如 63202、64000）同样返回带绝对偏移或簇号的 422；坏盘导入
+  只写临时文件，失败即删，原盘与在途流不变、进程存活。
+- **库级事务（`FatEditor`）**：`begin()` 仍把当前镜像流式复制到同卷
+  `.fat16-tx-*` 临时文件，改动只作用于临时文件；`commit()` 重写双 FAT、
+  `fsync` 后 `os.replace` 原子发布并重新校验，异常 `rollback()` 删除临时文件，
+  原盘不动（`tests/test_reliability.py` 覆盖强停语义）。
 - **有界内存**：解析只保留 FAT 与目录项元数据；导入、导出、簇搬移与文件读写
-  全部按 64 KiB 块流式处理。
+  全部按 64 KiB 定长块流式处理，快照按扇区重建、不缓存整盘，额外内存不随镜像
+  字节长度增长（32MiB 场景双导出下服务 RSS 约 37MiB）。
